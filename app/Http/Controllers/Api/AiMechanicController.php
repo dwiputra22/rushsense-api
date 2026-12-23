@@ -5,9 +5,14 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\AiDiagnosis;
 use App\Models\Vehicle;
+use Anthropic\Client;
+use Anthropic\Core\Exceptions\APIConnectionException;
+use Anthropic\Core\Exceptions\APIStatusException;
+use Anthropic\Core\Exceptions\AuthenticationException;
+use Anthropic\Core\Exceptions\InternalServerException;
+use Anthropic\Core\Exceptions\RateLimitException;
+use GuzzleHttp\Client as GuzzleClient;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 class AiMechanicController extends Controller
@@ -15,52 +20,56 @@ class AiMechanicController extends Controller
     public function analyze(Request $request, Vehicle $vehicle)
     {
         $data = $request->validate([
-            'dtc_codes' => 'nullable|array',
-            'dtc_codes.*' => 'string',
-            'anomalies' => 'nullable|array',
-            'anomalies.*.label' => 'required_with:anomalies|string',
+            'dtc_codes' => 'nullable|array|max:100',
+            'dtc_codes.*' => 'string|max:100',
+            'anomalies' => 'nullable|array|max:100',
+            'anomalies.*.label' => 'required_with:anomalies|string|max:100',
             'anomalies.*.actual_value' => 'required_with:anomalies|numeric',
             'anomalies.*.expected_mean' => 'required_with:anomalies|numeric',
-            'anomalies.*.severity' => 'required_with:anomalies|string',
+            'anomalies.*.severity' => 'required_with:anomalies|string|max:100',
             'health_score' => 'nullable|integer|min:0|max:100',
             'recent_avg_fuel_consumption' => 'nullable|numeric',
             'recent_eco_score' => 'nullable|integer',
-            'drift_signals' => 'nullable|array',
-            'drift_signals.*.sensor_label' => 'required_with:drift_signals|string',
-            'drift_signals.*.state_label' => 'required_with:drift_signals|string',
+            'drift_signals' => 'nullable|array|max:100',
+            'drift_signals.*.sensor_label' => 'required_with:drift_signals|string|max:100',
+            'drift_signals.*.state_label' => 'required_with:drift_signals|string|max:100',
             'drift_signals.*.old_mean' => 'required_with:drift_signals|numeric',
             'drift_signals.*.new_mean' => 'required_with:drift_signals|numeric',
             'drift_signals.*.change_percent' => 'required_with:drift_signals|numeric',
-            'drift_signals.*.direction' => 'required_with:drift_signals|string',
+            'drift_signals.*.direction' => 'required_with:drift_signals|string|max:100',
+            'language' => 'nullable|in:id,en',
         ]);
 
-        $timeout = (int) config('services.ollama.timeout', 120);
-        $model = config('services.ollama.model');
+        $model = config('services.anthropic.model');
 
-        if (!config('services.ollama.url') || !$model) {
+        if (!config('services.anthropic.api_key')) {
             return response()->json([
-                'error' => 'OLLAMA_URL / OLLAMA_MODEL belum diset di backend - fitur AI Mechanic '
-                    . 'butuh Ollama yang berjalan di server.',
+                'error' => 'ANTHROPIC_API_KEY belum diset di backend - fitur AI Mechanic butuh Claude.',
             ], 500);
         }
 
-        @set_time_limit($timeout + 15);
-
-        $lock = Cache::lock('ai-mechanic-busy', $timeout + 15);
-        if (!$lock->get()) {
-            return response()->json([
-                'error' => 'AI Mechanic masih memproses permintaan sebelumnya - coba lagi sebentar.',
-            ], 429);
-        }
+        @set_time_limit((int) config('services.anthropic.timeout', 120) + 15);
 
         try {
-            $explanation = $this->callOllama($data, $vehicle);
-        } finally {
-            $lock->release();
+            $explanation = $this->callClaude($data, $vehicle);
+        } catch (AuthenticationException $e) {
+            Log::error('AI Mechanic (Claude) auth error: ' . $e->getMessage());
+            return response()->json(['error' => 'API key Claude di backend tidak valid.'], 502);
+        } catch (RateLimitException $e) {
+            return response()->json(['error' => 'AI Mechanic sedang ramai - coba lagi sebentar.'], 429);
+        } catch (InternalServerException $e) {
+            Log::warning('AI Mechanic (Claude) server error: ' . $e->getMessage());
+            return response()->json(['error' => 'Server AI sedang sibuk - coba lagi sebentar.'], 503);
+        } catch (APIStatusException $e) {
+            Log::warning('AI Mechanic (Claude) API error: ' . $e->getMessage());
+            return response()->json(['error' => 'AI di server gagal memproses permintaan.'], 502);
+        } catch (APIConnectionException $e) {
+            Log::warning('AI Mechanic (Claude) connection error: ' . $e->getMessage());
+            return response()->json(['error' => 'AI di server tidak merespons - coba lagi.'], 504);
         }
 
         if ($explanation === null) {
-            return response()->json(['error' => 'AI di server tidak merespons - coba lagi.'], 502);
+            return response()->json(['error' => 'AI tidak dapat menganalisa data ini - coba lagi.'], 502);
         }
 
         $diagnosis = $vehicle->aiDiagnoses()->create([
@@ -76,49 +85,49 @@ class AiMechanicController extends Controller
         return $vehicle->aiDiagnoses()->orderByDesc('created_at')->limit(20)->get();
     }
 
-    protected function callOllama(array $context, Vehicle $vehicle): ?string
+    protected function callClaude(array $context, Vehicle $vehicle): ?string
     {
-        $cfg = config('services.ollama');
-        $prompt = $this->buildPrompt($context, $vehicle);
+        $cfg = config('services.anthropic');
 
-        try {
-            $request = Http::connectTimeout(5)->timeout((int) $cfg['timeout'])->acceptJson();
-            if (!empty($cfg['api_key'])) {
-                $request = $request->withToken($cfg['api_key']);
-            }
+        $client = new Client(
+            apiKey: $cfg['api_key'],
+            requestOptions: [
+                'transporter' => new GuzzleClient(['timeout' => (float) $cfg['timeout']]),
+                'maxRetries' => 1,
+            ],
+        );
 
-            $response = $request->post(rtrim($cfg['url'], '/') . '/api/chat', [
-                'model' => $cfg['model'],
-                'stream' => false,
-                'keep_alive' => $cfg['keep_alive'],
-                'messages' => [
-                    [
-                        'role' => 'system',
-                        'content' => 'Anda asisten mekanik mobil. Jawab HANYA dalam Bahasa Indonesia, '
-                            . 'singkat, tanpa markdown, dan jangan mengarang fakta di luar data yang diberikan.',
-                    ],
-                    ['role' => 'user', 'content' => $prompt],
-                ],
-                'options' => [
-                    'temperature' => 0.3,
-                    'num_predict' => 400,
-                    'num_ctx' => 2048,
-                ],
-            ]);
+        $language = ($context['language'] ?? 'id') === 'en' ? 'English' : 'Bahasa Indonesia';
 
-            if ($response->successful()) {
-                $text = trim((string) $response->json('message.content', ''));
-                if ($text !== '') {
-                    return $text;
-                }
-            }
+        $message = $client->beta->messages->create(
+            model: $cfg['model'],
+            maxTokens: 16000,
+            // Bila model menolak, server otomatis mencoba model cadangan yang direkomendasikan.
+            fallbacks: 'default',
+            betas: ['server-side-fallback-2026-07-01'],
+            outputConfig: ['effort' => 'medium'],
+            system: 'Anda asisten mekanik mobil untuk pengemudi di Indonesia. '
+                . "Jawab HANYA dalam {$language}, teks biasa tanpa markdown, "
+                . 'dan jangan mengarang fakta di luar data yang diberikan.',
+            messages: [
+                ['role' => 'user', 'content' => $this->buildPrompt($context, $vehicle)],
+            ],
+        );
 
-            Log::warning('AI Mechanic (Ollama) call failed: ' . $response->status() . ' ' . $response->body());
-        } catch (\Throwable $e) {
-            Log::warning('AI Mechanic (Ollama) exception: ' . $e->getMessage());
+        if ($message->stopReason === 'refusal') {
+            Log::warning('AI Mechanic (Claude) refused the request.');
+            return null;
         }
 
-        return null;
+        $text = '';
+        foreach ($message->content as $block) {
+            if ($block->type === 'text') {
+                $text .= $block->text;
+            }
+        }
+        $text = trim($text);
+
+        return $text === '' ? null : $text;
     }
 
     protected function buildPrompt(array $context, Vehicle $vehicle): string
@@ -153,7 +162,7 @@ class AiMechanicController extends Controller
 
         return <<<PROMPT
         Anda adalah mekanik berpengalaman yang menjelaskan kondisi kendaraan
-        ke pemilik awam (bukan mekanik) dalam Bahasa Indonesia yang jelas dan
+        ke pemilik awam (bukan mekanik) dengan bahasa yang jelas dan
         tidak menakut-nakuti secara berlebihan.
 
         Kendaraan: {$vehicleDesc}

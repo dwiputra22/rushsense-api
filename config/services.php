@@ -39,14 +39,15 @@ return [
         'api_key' => env('DEVICE_API_KEY'),
     ],
 
-    'ollama' => [
-        'url' => env('OLLAMA_URL', 'http://127.0.0.1:11434'),
-        'model' => env('OLLAMA_MODEL', 'qwen2.5:0.5b'),
-        // Inferensi di CPU lambat; timeout harus lebih kecil dari receiveTimeout app.
-        'timeout' => (int) env('OLLAMA_TIMEOUT', 120),
-        'keep_alive' => env('OLLAMA_KEEP_ALIVE', '30m'),
-        // Opsional: Bearer token kalau Ollama ada di belakang reverse proxy.
-        'api_key' => env('OLLAMA_API_KEY'),
+    'anthropic' => [
+        'api_key' => env('ANTHROPIC_API_KEY'),
+        'model' => env('ANTHROPIC_MODEL', 'claude-opus-5-5'),
+        // Harus lebih kecil dari receiveTimeout app (150 dtk).
+        'timeout' => (int) env('ANTHROPIC_TIMEOUT', 120),
+        // Batas pemakaian supaya biaya Claude tetap terkendali kalau key aplikasi bocor.
+        'per_vehicle_per_minute' => (int) env('AI_MECHANIC_PER_VEHICLE_PER_MINUTE', 3),
+        'per_minute' => (int) env('AI_MECHANIC_PER_MINUTE', 10),
+        'per_day' => (int) env('AI_MECHANIC_PER_DAY', 50),
     ],
 
 ];

@@ -24,6 +24,7 @@ Route::middleware('device.key')->group(function () {
     Route::post('/vehicles/{vehicle}/maintenance', [MaintenanceController::class, 'store']);
     Route::get('/vehicles/{vehicle}/maintenance', [MaintenanceController::class, 'index']);
 
-    Route::post('/vehicles/{vehicle}/ai-mechanic', [AiMechanicController::class, 'analyze']);
+    Route::post('/vehicles/{vehicle}/ai-mechanic', [AiMechanicController::class, 'analyze'])
+        ->middleware('throttle:ai-mechanic');
     Route::get('/vehicles/{vehicle}/ai-mechanic', [AiMechanicController::class, 'history']);
 });
